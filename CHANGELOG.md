@@ -46,6 +46,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `docker-compose.simple.yml` and the README example set four workers, which the
+  server rejects while build tags are enabled
 - "Recent uploads" showed the first packages by name instead of the newest ones
 - Search ignored every package after the first 1000
 - "Latest version" compared versions as text, so 1.9 ranked above 1.10
