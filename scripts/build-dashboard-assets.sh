@@ -11,11 +11,11 @@
 
 set -euo pipefail
 
-TAILWIND_VERSION="4.3.3"
-HTMX_VERSION="4.0.0"
+TAILWIND_VERSION="4.3.5"
+HTMX_VERSION="4.0.2"
 # Atkinson Hyperlegible Next (UI text) and Mono (package data), SIL OFL 1.1,
 # served as variable-weight Latin subsets from the Fontsource builds.
-FONTSOURCE_VERSION="5.3.0"
+FONTSOURCE_VERSION="5.3.1"
 FONT_FAMILIES=("atkinson-hyperlegible-next" "atkinson-hyperlegible-mono")
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

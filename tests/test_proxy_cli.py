@@ -7,7 +7,7 @@ import sys
 import time
 from pathlib import Path
 
-import httpx
+import httpx2
 import pytest
 
 
@@ -35,13 +35,13 @@ def test_cli_serves_both_proxy_layouts(tmp_path, forwarded_prefix):
             stdout=log, stderr=subprocess.STDOUT,
         )
         try:
-            with httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=2) as client:
+            with httpx2.Client(base_url=f"http://127.0.0.1:{port}", timeout=2) as client:
                 deadline = time.monotonic() + 15
                 while True:
                     try:
                         client.get(f"{forwarded_prefix}/health")
                         break
-                    except httpx.ConnectError:
+                    except httpx2.ConnectError:
                         if process.poll() is not None or time.monotonic() >= deadline:
                             log.seek(0)
                             pytest.fail(log.read())
