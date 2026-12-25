@@ -40,7 +40,7 @@ services:
       start_period: 10s
 
   minio:
-    image: cgr.dev/chainguard/minio:latest-dev@sha256:ca7d2c6c1d7eeb42d33b5834a35c81446be8f78a032752c692f8632df4a06ba1
+    image: cgr.dev/chainguard/minio:latest-dev@sha256:74cc9f66a90356f1313dfdaca8460bf03431d05a7e4fb1d0c1f1c1515758cc8a
     ports:
       - "9000:9000"
       - "9001:9001"
