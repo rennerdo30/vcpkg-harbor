@@ -132,7 +132,7 @@ Common settings:
 # Server
 VCPKG_SERVER_HOST=0.0.0.0
 VCPKG_SERVER_PORT=15151
-VCPKG_SERVER_WORKERS=4
+VCPKG_SERVER_WORKERS=1
 VCPKG_SERVER_READ_ONLY=false
 
 # Storage (filesystem is the default)
