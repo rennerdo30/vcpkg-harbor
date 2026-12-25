@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The filesystem backend no longer serves incomplete packages. A download during an
+  upload returned the part received so far, and a server that was killed during an
+  upload kept serving that part and rejected uploading the package again
+
 ## [2.1.0] - 2026-12-26
 
 ### Added
