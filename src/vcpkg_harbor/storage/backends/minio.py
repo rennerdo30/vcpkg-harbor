@@ -2,9 +2,8 @@
 
 import asyncio
 from collections.abc import AsyncIterator
-from datetime import datetime
 from io import BytesIO
-from typing import Any
+from typing import Any, BinaryIO, cast
 
 import structlog
 from minio import Minio
@@ -18,8 +17,12 @@ from vcpkg_harbor.core.exceptions import (
 )
 from vcpkg_harbor.storage.base import PackageInfo
 from vcpkg_harbor.storage.layout import object_key, parse_object_key
+from vcpkg_harbor.storage.streams import DOWNLOAD_CHUNK_SIZE, UPLOAD_PART_SIZE, run_upload
 
 logger = structlog.get_logger(__name__)
+
+# Tells the MinIO SDK to read the stream until it ends.
+UNKNOWN_LENGTH = -1
 
 
 class MinioBackend:
@@ -139,10 +142,8 @@ class MinioBackend:
             )
 
             try:
-                # Read in chunks
-                chunk_size = 64 * 1024  # 64KB chunks
                 while True:
-                    chunk = await loop.run_in_executor(None, response.read, chunk_size)
+                    chunk = await loop.run_in_executor(None, response.read, DOWNLOAD_CHUNK_SIZE)
                     if not chunk:
                         break
                     yield chunk
@@ -177,36 +178,20 @@ class MinioBackend:
             raise PackageAlreadyExistsError(name, version, sha, triplet)
 
         try:
-            # Collect all data chunks
-            chunks = []
-            async for chunk in data:
-                chunks.append(chunk)
-            body = b"".join(chunks)
-            actual_size = len(body)
-
-            loop = asyncio.get_event_loop()
-            result = await loop.run_in_executor(
-                None,
-                lambda: self.client.put_object(
+            _, actual_size = await run_upload(
+                data,
+                lambda reader: self.client.put_object(
                     bucket_name=self.bucket,
                     object_name=object_path,
-                    data=BytesIO(body),
-                    length=actual_size,
+                    data=cast(BinaryIO, reader),
+                    length=UNKNOWN_LENGTH if size is None else size,
                     content_type="application/octet-stream",
+                    part_size=UPLOAD_PART_SIZE,
                 ),
             )
 
             logger.info("Package uploaded", path=object_path, size=actual_size)
-
-            return PackageInfo(
-                name=name,
-                version=version,
-                sha=sha,
-                triplet=triplet,
-                size=actual_size,
-                etag=result.etag if hasattr(result, "etag") else None,
-                created_at=datetime.utcnow(),
-            )
+            return await self.stat(name, version, sha, triplet, scope)
 
         except PackageAlreadyExistsError:
             raise

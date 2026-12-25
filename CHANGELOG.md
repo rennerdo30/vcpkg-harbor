@@ -24,9 +24,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Storage backend metadata API** - `put_metadata`, `get_metadata`,
   `delete_metadata` and `list_metadata` let the tag index work identically on
   every backend; package operations take an optional `scope` prefix
+- **Package list sorting** - Sort by name, builds, size or last upload. The list
+  shows the number of results and pages, pages through search results too, and
+  has new columns for builds and the last upload
+- **Copy button for ABI hashes** on the package page, which only showed the first
+  twelve characters
+
+### Performance
+
+- HEAD and GET requests no longer hash the whole package on the filesystem
+  backend, which made every check as slow as reading the file
+- HEAD and GET requests resolve a package once instead of twice, which saves at
+  least one round trip per request on the object stores
+- Uploads to S3, MinIO, Azure and Google Cloud Storage stream in parts instead of
+  holding the package in memory two to three times. Google Cloud Storage
+  downloads stream as well
+- S3 listings, filesystem listings and Azure downloads no longer block all other
+  requests while they run
+- Dashboard pages share one storage listing instead of making two each
+- Uploads into a tag with retention limits no longer re-read every entry of the tag
+
+### Fixed
+
+- "Recent uploads" showed the first packages by name instead of the newest ones
+- Search ignored every package after the first 1000
+- "Latest version" compared versions as text, so 1.9 ranked above 1.10
+- The package page counted at most 50 builds in its totals
+- Downloads from a write-only server return 404 instead of 200 without a body
+- Filesystem timestamps carry a time zone, so the dashboard shows the right time
+  when server and browser are in different ones
 
 ### Changed
 
+- **Filesystem ETags** are derived from modification time and size instead of the
+  MD5 of the content. ETags are opaque; use the ABI hash to identify a package
 - MinIO containers use a maintained, digest-pinned Chainguard image after public
   Quay pulls became unavailable; existing volumes require write access for UID 65532
 
@@ -36,9 +67,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   column in view on phones; failed refreshes keep the last figures and show a
   notice. Atkinson Hyperlegible Next and Mono are bundled and served locally
 - **Dependencies** - Python dependencies raised to their current releases
-  (FastAPI 0.141, Starlette 1.6, uvicorn 0.53, Pydantic 2.13, structlog 26,
-  pytest 9, mypy 2.3, ruff 0.16), HTMX 2.0 to 4.0, and the documentation site to
-  Astro 7.3, Starlight 0.42.3 and Mermaid 12
+  (FastAPI 0.168, Starlette 1.11, uvicorn 0.58, Pydantic 2.14, structlog 26,
+  pytest 9, mypy 2.5, ruff 0.17), HTMX 2.0 to 4.0, and the documentation site to
+  Astro 7.5, Starlight 0.43 and Mermaid 12.4. The test suite uses httpx2, which
+  replaces httpx in Starlette's test client
 - Package uploads report `tag`, `namespace`, `deduplicated` and `evicted`
 - `list_packages` now uses a shared key parser on every backend, so harbor's own
   bookkeeping documents are never reported as packages

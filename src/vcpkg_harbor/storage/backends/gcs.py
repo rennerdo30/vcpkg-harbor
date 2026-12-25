@@ -2,7 +2,6 @@
 
 import asyncio
 from collections.abc import AsyncIterator
-from datetime import datetime
 from typing import Any, cast
 
 import structlog
@@ -15,8 +14,12 @@ from vcpkg_harbor.core.exceptions import (
 )
 from vcpkg_harbor.storage.base import PackageInfo
 from vcpkg_harbor.storage.layout import object_key, parse_object_key
+from vcpkg_harbor.storage.streams import DOWNLOAD_CHUNK_SIZE, UPLOAD_PART_SIZE, run_upload
 
 logger = structlog.get_logger(__name__)
+
+# Bytes fetched per request during a download.
+DOWNLOAD_RANGE_SIZE = 8 * 1024 * 1024
 
 
 class GCSBackend:
@@ -114,7 +117,7 @@ class GCSBackend:
         try:
             loop = asyncio.get_event_loop()
             blob = self.bucket.blob(blob_name)
-            return await loop.run_in_executor(None, blob.exists)
+            return bool(await loop.run_in_executor(None, blob.exists))
         except Exception as e:
             raise StorageError(f"Error checking package existence: {e}", cause=e)
 
@@ -130,19 +133,27 @@ class GCSBackend:
         blob_name = self._get_blob_name(name, version, sha, triplet, scope)
         logger.debug("Getting package", blob=blob_name)
 
-        if not await self.exists(name, version, sha, triplet, scope):
-            logger.warning("Package not found", blob=blob_name)
-            raise PackageNotFoundError(name, version, sha, triplet)
-
         try:
             loop = asyncio.get_event_loop()
-            blob = self.bucket.blob(blob_name)
-            data = await loop.run_in_executor(None, blob.download_as_bytes)
+            blob = await loop.run_in_executor(None, self.bucket.get_blob, blob_name)
+            if blob is None:
+                logger.warning("Package not found", blob=blob_name)
+                raise PackageNotFoundError(name, version, sha, triplet)
 
-            # Yield in chunks
-            chunk_size = 64 * 1024
-            for i in range(0, len(data), chunk_size):
-                yield data[i : i + chunk_size]
+            # Fetches one range at a time instead of the whole package. Pinning the
+            # generation keeps ranges of a replaced package from being mixed.
+            reader = blob.open(
+                "rb", chunk_size=DOWNLOAD_RANGE_SIZE, if_generation_match=blob.generation
+            )
+            remaining = blob.size or 0
+            while remaining > 0:
+                chunk = await loop.run_in_executor(
+                    None, reader.read, min(DOWNLOAD_CHUNK_SIZE, remaining)
+                )
+                if not chunk:
+                    raise StorageError(f"Package ended {remaining} bytes early")
+                remaining -= len(chunk)
+                yield chunk
 
         except PackageNotFoundError:
             raise
@@ -169,33 +180,16 @@ class GCSBackend:
             raise PackageAlreadyExistsError(name, version, sha, triplet)
 
         try:
-            chunks = []
-            async for chunk in data:
-                chunks.append(chunk)
-            body = b"".join(chunks)
-            actual_size = len(body)
-
-            loop = asyncio.get_event_loop()
-            blob = self.bucket.blob(blob_name)
-            await loop.run_in_executor(
-                None,
-                lambda: blob.upload_from_string(body, content_type="application/octet-stream"),
+            blob = self.bucket.blob(blob_name, chunk_size=UPLOAD_PART_SIZE)
+            _, actual_size = await run_upload(
+                data,
+                lambda reader: blob.upload_from_file(
+                    reader, size=size, content_type="application/octet-stream"
+                ),
             )
-
-            # Reload to get metadata
-            await loop.run_in_executor(None, blob.reload)
 
             logger.info("Package uploaded", blob=blob_name, size=actual_size)
-
-            return PackageInfo(
-                name=name,
-                version=version,
-                sha=sha,
-                triplet=triplet,
-                size=actual_size,
-                etag=blob.etag,
-                created_at=datetime.utcnow(),
-            )
+            return await self.stat(name, version, sha, triplet, scope)
 
         except PackageAlreadyExistsError:
             raise
@@ -239,8 +233,7 @@ class GCSBackend:
         """Get package information."""
         blob_name = self._get_blob_name(name, version, sha, triplet, scope)
 
-        if not await self.exists(name, version, sha, triplet, scope):
-            raise PackageNotFoundError(name, version, sha, triplet)
+        from google.api_core.exceptions import NotFound
 
         try:
             loop = asyncio.get_event_loop()
@@ -258,8 +251,8 @@ class GCSBackend:
                 created_at=blob.time_created,
             )
 
-        except PackageNotFoundError:
-            raise
+        except NotFound:
+            raise PackageNotFoundError(name, version, sha, triplet)
         except Exception as e:
             raise StorageError(f"Error getting package info: {e}", cause=e)
 
@@ -330,12 +323,14 @@ class GCSBackend:
 
     async def get_metadata(self, key: str) -> bytes | None:
         """Read a bookkeeping document."""
+        from google.api_core.exceptions import NotFound
+
         try:
             loop = asyncio.get_event_loop()
             blob = self.bucket.blob(key)
-            if not await loop.run_in_executor(None, blob.exists):
-                return None
             return bytes(await loop.run_in_executor(None, blob.download_as_bytes))
+        except NotFound:
+            return None
         except Exception as e:
             logger.error("Error reading metadata", key=key, error=str(e))
             raise StorageError(f"Error reading metadata: {e}", cause=e)
@@ -391,7 +386,7 @@ class GCSBackend:
         """Check if GCS is healthy."""
         try:
             loop = asyncio.get_event_loop()
-            return await loop.run_in_executor(None, self.bucket.exists)
+            return bool(await loop.run_in_executor(None, self.bucket.exists))
         except Exception as e:
             logger.warning("Health check failed", error=str(e))
             return False

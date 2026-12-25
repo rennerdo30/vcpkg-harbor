@@ -54,6 +54,10 @@ VCPKG_S3_REGION=us-west-2
 # Leave credentials empty to use IAM role
 ```
 
+Packages above 8 MiB are uploaded in parts. Besides `s3:ListBucket`, `s3:GetObject`,
+`s3:PutObject` and `s3:DeleteObject`, allow `s3:AbortMultipartUpload` so that the parts
+of an interrupted upload are removed.
+
 ### Azure Blob Storage
 
 Azure Blob storage for Microsoft Azure deployments.
