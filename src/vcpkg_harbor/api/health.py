@@ -110,8 +110,6 @@ async def health_details(request: Request) -> dict[str, Any]:
     stats_service = request.app.state.stats_service
 
     storage_healthy = await storage.health_check()
-    storage_stats = await storage.get_stats()
-
     cache_stats = await stats_service.get_cache_stats()
     request_stats = stats_service.get_request_stats()
     uptime = stats_service.get_uptime_human()
@@ -123,9 +121,9 @@ async def health_details(request: Request) -> dict[str, Any]:
         "timestamp": datetime.utcnow().isoformat(),
         "storage": {
             "healthy": storage_healthy,
-            "backend": storage_stats.get("backend", "unknown"),
-            "total_packages": storage_stats.get("total_packages", 0),
-            "total_size_bytes": storage_stats.get("total_size_bytes", 0),
+            "backend": cache_stats.backend_type,
+            "total_packages": cache_stats.total_packages,
+            "total_size_bytes": cache_stats.total_size_bytes,
         },
         "cache": {
             "hits": cache_stats.cache_hits,

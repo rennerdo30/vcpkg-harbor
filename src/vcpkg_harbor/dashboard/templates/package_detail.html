@@ -12,13 +12,12 @@
 {% endblock %}
 
 {% block content %}
-{% set triplets = versions|map(attribute="triplet")|unique|list %}
 <div class="space-y-6">
     <section class="panel" aria-label="Summary">
         <div class="ledger ledger-3">
-            {{ ledger_item("Cached builds", versions|length|count) }}
+            {{ ledger_item("Cached builds", build_count|count) }}
             {{ ledger_item("Total size", total_size|filesize) }}
-            {{ ledger_item("Triplets", triplets|length|count) }}
+            {{ ledger_item("Triplets", triplet_count|count) }}
         </div>
     </section>
 
@@ -26,7 +25,13 @@
     <section class="panel overflow-hidden" aria-labelledby="versions-title">
         <div class="panel-head">
             <h2 id="versions-title" class="panel-title">Cached builds</h2>
-            <p class="text-sm text-ink-muted">Sorted by version. Each ABI hash is a distinct build.</p>
+            <p class="text-sm text-ink-muted">
+                {% if build_count > versions|length %}
+                Showing the {{ versions|length|count }} newest of {{ build_count|count }}. Each ABI hash is a distinct build.
+                {% else %}
+                Newest version first. Each ABI hash is a distinct build.
+                {% endif %}
+            </p>
         </div>
         <div class="table-wrap">
             <table class="table">
@@ -45,7 +50,13 @@
                     <tr>
                         <th scope="row" class="sticky-col mono">{{ version.version }}</th>
                         <td class="mono">{{ version.triplet }}</td>
-                        <td class="mono" title="{{ version.sha }}"><span class="sr-only">Starts with </span>{{ version.sha[:12] }}…</td>
+                        <td class="mono">
+                            <button type="button" class="hash-btn" data-copy="{{ version.sha }}" title="Copy {{ version.sha }}">
+                                <span class="sr-only">Copy ABI hash starting with</span>
+                                <span class="hash-label" data-copy-label>{{ version.sha[:12] }}{% if version.sha|length > 12 %}…{% endif %}</span>
+                                {{ icon("copy", "h-4 w-4") }}
+                            </button>
+                        </td>
                         <td class="num primary">{{ version.size|filesize }}</td>
                         <td class="num">{{ timestamp(version.created_at) }}</td>
                     </tr>

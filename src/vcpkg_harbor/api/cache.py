@@ -68,26 +68,21 @@ async def _check_package(
     start_time = time.time()
 
     try:
-        exists = await cache_service.check_exists(name, version, sha, triplet, tag=tag)
-
-        if exists:
-            stats_service.record_cache_hit()
-            stats_service.record_head_request(success=True)
-
-            # Get package info for headers
-            try:
-                info = await cache_service.get_package_info(name, version, sha, triplet, tag=tag)
-                response = Response(status_code=200)
-                response.headers["Content-Length"] = str(info.size)
-                if info.etag:
-                    response.headers["ETag"] = info.etag
-                return response
-            except Exception:
-                return Response(status_code=200)
-        else:
+        try:
+            info = await cache_service.get_package_info(name, version, sha, triplet, tag=tag)
+        except PackageNotFoundError:
             stats_service.record_cache_miss()
             stats_service.record_head_request(success=False)
             raise HTTPException(status_code=404, detail="Package not found")
+
+        stats_service.record_cache_hit()
+        stats_service.record_head_request(success=True)
+
+        response = Response(status_code=200)
+        response.headers["Content-Length"] = str(info.size)
+        if info.etag:
+            response.headers["ETag"] = info.etag
+        return response
 
     except (InvalidKeyError, InvalidTagError, TagsDisabledError) as e:
         raise _reject_bad_tag(e)
@@ -123,9 +118,8 @@ async def _download_package(
     start_time = time.time()
 
     try:
-        # Get package info for headers
         try:
-            info = await cache_service.get_package_info(name, version, sha, triplet, tag=tag)
+            info, chunks = await cache_service.open_package(name, version, sha, triplet, tag=tag)
             headers = {
                 "Content-Length": str(info.size),
                 "Content-Type": "application/octet-stream",
@@ -140,7 +134,7 @@ async def _download_package(
         # Stream the package content
         async def stream_package() -> AsyncIterator[bytes]:
             try:
-                async for chunk in cache_service.get_package(name, version, sha, triplet, tag=tag):
+                async for chunk in chunks:
                     yield chunk
                 stats_service.record_download()
                 stats_service.record_cache_hit()

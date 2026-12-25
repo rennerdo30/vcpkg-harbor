@@ -2,7 +2,6 @@
 
 import asyncio
 from collections.abc import AsyncIterator
-from datetime import datetime
 from io import BytesIO
 from typing import Any
 
@@ -16,8 +15,12 @@ from vcpkg_harbor.core.exceptions import (
 )
 from vcpkg_harbor.storage.base import PackageInfo
 from vcpkg_harbor.storage.layout import object_key, parse_object_key
+from vcpkg_harbor.storage.streams import DOWNLOAD_CHUNK_SIZE, UPLOAD_PART_SIZE, run_upload
 
 logger = structlog.get_logger(__name__)
+
+# Parts of one package uploaded in parallel.
+UPLOAD_CONCURRENCY = 4
 
 
 class S3Backend:
@@ -153,11 +156,10 @@ class S3Backend:
             )
 
             body = response["Body"]
-            chunk_size = 64 * 1024
 
             try:
                 while True:
-                    chunk = await loop.run_in_executor(None, body.read, chunk_size)
+                    chunk = await loop.run_in_executor(None, body.read, DOWNLOAD_CHUNK_SIZE)
                     if not chunk:
                         break
                     yield chunk
@@ -190,34 +192,26 @@ class S3Backend:
             raise PackageAlreadyExistsError(name, version, sha, triplet)
 
         try:
-            chunks = []
-            async for chunk in data:
-                chunks.append(chunk)
-            body = b"".join(chunks)
-            actual_size = len(body)
+            from boto3.s3.transfer import TransferConfig
 
-            loop = asyncio.get_event_loop()
-            result = await loop.run_in_executor(
-                None,
-                lambda: self.client.put_object(
-                    Bucket=self.bucket,
-                    Key=key,
-                    Body=BytesIO(body),
-                    ContentType="application/octet-stream",
+            config = TransferConfig(
+                multipart_threshold=UPLOAD_PART_SIZE,
+                multipart_chunksize=UPLOAD_PART_SIZE,
+                max_concurrency=UPLOAD_CONCURRENCY,
+            )
+            _, actual_size = await run_upload(
+                data,
+                lambda reader: self.client.upload_fileobj(
+                    reader,
+                    self.bucket,
+                    key,
+                    ExtraArgs={"ContentType": "application/octet-stream"},
+                    Config=config,
                 ),
             )
 
             logger.info("Package uploaded", key=key, size=actual_size)
-
-            return PackageInfo(
-                name=name,
-                version=version,
-                sha=sha,
-                triplet=triplet,
-                size=actual_size,
-                etag=result.get("ETag", "").strip('"'),
-                created_at=datetime.utcnow(),
-            )
+            return await self.stat(name, version, sha, triplet, scope)
 
         except PackageAlreadyExistsError:
             raise
@@ -295,14 +289,14 @@ class S3Backend:
         """List packages in storage."""
         logger.debug("Listing packages", prefix=prefix, limit=limit, offset=offset)
 
-        try:
+        def _list() -> list[PackageInfo]:
             paginator = self.client.get_paginator("list_objects_v2")
 
             kwargs = {"Bucket": self.bucket}
             if prefix:
                 kwargs["Prefix"] = prefix
 
-            packages = []
+            packages: list[PackageInfo] = []
             count = 0
 
             for page in paginator.paginate(**kwargs):
@@ -334,6 +328,9 @@ class S3Backend:
 
             return packages
 
+        try:
+            loop = asyncio.get_event_loop()
+            return await loop.run_in_executor(None, _list)
         except Exception as e:
             logger.error("Error listing packages", error=str(e))
             raise StorageError(f"Error listing packages: {e}", cause=e)

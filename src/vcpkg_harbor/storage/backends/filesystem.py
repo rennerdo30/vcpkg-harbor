@@ -1,9 +1,9 @@
 """Filesystem storage backend implementation."""
 
-import hashlib
+import asyncio
 import os
-from collections.abc import AsyncIterator
-from datetime import datetime
+from collections.abc import AsyncIterator, Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -18,12 +18,26 @@ from vcpkg_harbor.core.exceptions import (
     StorageError,
 )
 from vcpkg_harbor.storage.base import PackageInfo
-from vcpkg_harbor.storage.layout import object_key, parse_object_key
+from vcpkg_harbor.storage.layout import (
+    OBJECTS_PREFIX,
+    RESERVED_PREFIX,
+    object_key,
+    parse_object_key,
+)
 
 logger = structlog.get_logger(__name__)
 
-# Size of the chunks used for streaming reads and hashing.
+# Size of the chunks used for streaming reads.
 CHUNK_SIZE = 64 * 1024
+
+
+def _etag(stat: os.stat_result) -> str:
+    """Derive an ETag from file metadata, as web servers do for static files.
+
+    Packages are never modified in place, so modification time and size identify
+    the content without reading it.
+    """
+    return f"{stat.st_mtime_ns:x}-{stat.st_size:x}"
 
 
 class FilesystemBackend:
@@ -143,26 +157,21 @@ class FilesystemBackend:
             package_path.parent.mkdir(parents=True, exist_ok=True)
 
             # Write data to file
-            total_size = 0
-            hasher = hashlib.md5()
-
             async with aiofiles.open(package_path, "wb") as f:
                 async for chunk in data:
                     await f.write(chunk)
-                    total_size += len(chunk)
-                    hasher.update(chunk)
 
-            etag = hasher.hexdigest()
-            logger.info("Package uploaded", path=str(package_path), size=total_size)
+            stat = package_path.stat()
+            logger.info("Package uploaded", path=str(package_path), size=stat.st_size)
 
             return PackageInfo(
                 name=name,
                 version=version,
                 sha=sha,
                 triplet=triplet,
-                size=total_size,
-                etag=etag,
-                created_at=datetime.utcnow(),
+                size=stat.st_size,
+                etag=_etag(stat),
+                created_at=datetime.fromtimestamp(stat.st_ctime, UTC),
             )
 
         except PackageAlreadyExistsError:
@@ -223,17 +232,8 @@ class FilesystemBackend:
         """Get package information."""
         package_path = self._get_package_path(name, version, sha, triplet, scope)
 
-        if not package_path.exists():
-            raise PackageNotFoundError(name, version, sha, triplet)
-
         try:
             stat = package_path.stat()
-
-            # Calculate MD5 for etag
-            hasher = hashlib.md5()
-            async with aiofiles.open(package_path, "rb") as f:
-                while chunk := await f.read(CHUNK_SIZE):
-                    hasher.update(chunk)
 
             return PackageInfo(
                 name=name,
@@ -241,12 +241,12 @@ class FilesystemBackend:
                 sha=sha,
                 triplet=triplet,
                 size=stat.st_size,
-                etag=hasher.hexdigest(),
-                created_at=datetime.fromtimestamp(stat.st_ctime),
+                etag=_etag(stat),
+                created_at=datetime.fromtimestamp(stat.st_ctime, UTC),
             )
 
-        except PackageNotFoundError:
-            raise
+        except FileNotFoundError:
+            raise PackageNotFoundError(name, version, sha, triplet)
         except Exception as e:
             raise StorageError(f"Error getting package info: {e}", cause=e)
 
@@ -259,50 +259,64 @@ class FilesystemBackend:
         """List packages in storage."""
         logger.debug("Listing packages", prefix=prefix, limit=limit, offset=offset)
 
-        packages: list[PackageInfo] = []
-        count = 0
-
         try:
-            for path in sorted(self.base_path.rglob("*")):
-                if not path.is_file():
-                    continue
-
-                key = path.relative_to(self.base_path).as_posix()
-                parsed = parse_object_key(key)
-                if parsed is None:
-                    # Bookkeeping documents and stray files are not packages.
-                    continue
-
-                # Filter on the package identity so that both the shared copy
-                # and tag scoped copies are matched the same way.
-                if prefix and not parsed.key.path.startswith(prefix):
-                    continue
-
-                count += 1
-                if count <= offset:
-                    continue
-
-                stat = path.stat()
-                packages.append(
-                    PackageInfo(
-                        name=parsed.key.name,
-                        version=parsed.key.version,
-                        sha=parsed.key.sha,
-                        triplet=parsed.key.triplet,
-                        size=stat.st_size,
-                        created_at=datetime.fromtimestamp(stat.st_ctime),
-                        tag=parsed.tag,
-                    )
-                )
-
-                if limit and len(packages) >= limit:
-                    return packages
-
-            return packages
-
+            packages = await asyncio.to_thread(self._scan_packages, prefix)
         except Exception as e:
             logger.error("Error listing packages", error=str(e))
             raise StorageError(f"Error listing packages: {e}", cause=e)
+
+        return packages[offset : offset + limit if limit else None]
+
+    def _scan_packages(self, prefix: str | None) -> list[PackageInfo]:
+        """Collect all packages in key order. Blocking, runs in a worker thread."""
+        found: list[tuple[list[str], PackageInfo]] = []
+
+        for key in self._object_keys():
+            parsed = parse_object_key(key)
+            if parsed is None:
+                # Stray files are not packages.
+                continue
+
+            # Filter on the package identity so that both the shared copy
+            # and tag scoped copies are matched the same way.
+            if prefix and not parsed.key.path.startswith(prefix):
+                continue
+
+            try:
+                stat = os.stat(self.base_path / key)
+            except FileNotFoundError:
+                # Deleted while the scan was running.
+                continue
+
+            info = PackageInfo(
+                name=parsed.key.name,
+                version=parsed.key.version,
+                sha=parsed.key.sha,
+                triplet=parsed.key.triplet,
+                size=stat.st_size,
+                created_at=datetime.fromtimestamp(stat.st_ctime, UTC),
+                tag=parsed.tag,
+            )
+            found.append((key.split("/"), info))
+
+        found.sort(key=lambda item: item[0])
+        return [info for _, info in found]
+
+    def _object_keys(self) -> Iterator[str]:
+        """Yield the storage key of every file outside the bookkeeping index.
+
+        The index holds two documents per package, so skipping it avoids most of
+        the directory tree.
+        """
+        reserved_root = str(self.base_path / RESERVED_PREFIX)
+        objects_directory = OBJECTS_PREFIX.rpartition("/")[2]
+
+        for directory, subdirectories, files in os.walk(self.base_path):
+            if directory == reserved_root:
+                subdirectories[:] = [d for d in subdirectories if d == objects_directory]
+            location = Path(directory).relative_to(self.base_path)
+            for file in files:
+                yield (location / file).as_posix()
 
     async def put_metadata(self, key: str, data: bytes) -> None:
         """Store a bookkeeping document."""

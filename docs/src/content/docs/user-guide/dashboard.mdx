@@ -29,16 +29,16 @@ The main dashboard shows:
 Browse all cached packages:
 
 - Search by package name
-- View package versions
-- See package sizes
+- Sort by name, number of builds, size or last upload
+- See the latest version, number of builds and size
 - Navigate to package details
 
 ### Package Details
 
 For each package:
 
-- All cached versions
-- SHA hashes
+- All cached versions, newest first
+- ABI hashes, with a button that copies the full hash
 - File sizes
 - Cache timestamps
 
@@ -105,6 +105,9 @@ Two things make this work in a locked-down environment:
 The dashboard uses HTMX for automatic updates:
 
 - Statistics refresh every 30 seconds
+- Package figures come from a storage listing that is reused for up to 15 seconds.
+  Uploads and deletes handled by the server show up at once; files changed directly
+  in the storage appear after that time
 - No page reloads required
 - Minimal bandwidth usage
 - If a refresh fails, the last figures stay on screen and a notice explains
