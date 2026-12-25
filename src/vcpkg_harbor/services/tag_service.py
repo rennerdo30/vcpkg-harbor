@@ -115,6 +115,10 @@ class TagService:
         self.config: TagSettings = settings.tags
         self._pattern = re.compile(self.config.pattern)
         self._locks = [asyncio.Lock() for _ in range(LOCK_STRIPES)]
+        # Entries of the namespaces retention has looked at. Reading them back
+        # takes one request per package, on every upload. Build tags require a
+        # single writer process, so the copies cannot go stale.
+        self._entries: dict[str, dict[PackageKey, TagEntry]] = {}
 
     # ------------------------------------------------------------------
     # Configuration helpers
@@ -318,13 +322,15 @@ class TagService:
             The updated reference counter
         """
         async with self._lock_for(key):
-            document = {
-                "version": INDEX_VERSION,
-                "size": size,
-                "registered_at": _as_utc(registered_at).isoformat(),
-                "scope": scope,
-            }
-            await self._write_document(tag_entry_key(namespace, key), document)
+            await self._write_entry(
+                TagEntry(
+                    namespace=namespace,
+                    key=key,
+                    size=size,
+                    registered_at=_as_utc(registered_at),
+                    scope=scope,
+                )
+            )
 
             refs = await self.get_refs(key)
             namespaces = set(refs.namespaces) if refs else set()
@@ -353,6 +359,8 @@ class TagService:
         """
         async with self._lock_for(key):
             await self.storage.delete_metadata(tag_entry_key(namespace, key))
+            if namespace in self._entries:
+                self._entries[namespace].pop(key, None)
 
             refs = await self.get_refs(key)
             if refs is None:
@@ -391,6 +399,20 @@ class TagService:
             True if the object should be deleted
         """
         return scope is not None or remaining_references == 0
+
+    async def _write_entry(self, entry: TagEntry) -> None:
+        """Persist a package's membership in a namespace."""
+        await self._write_document(
+            tag_entry_key(entry.namespace, entry.key),
+            {
+                "version": INDEX_VERSION,
+                "size": entry.size,
+                "registered_at": entry.registered_at.isoformat(),
+                "scope": entry.scope,
+            },
+        )
+        if entry.namespace in self._entries:
+            self._entries[entry.namespace][entry.key] = entry
 
     async def _write_refs(self, record: RefRecord) -> None:
         """Persist a reference counter."""
@@ -444,14 +466,13 @@ class TagService:
             package=key.path,
             namespace=self.default_namespace,
         )
-        await self._write_document(
-            tag_entry_key(self.default_namespace, key),
-            {
-                "version": INDEX_VERSION,
-                "size": info.size,
-                "registered_at": _as_utc(info.created_at).isoformat(),
-                "scope": None,
-            },
+        await self._write_entry(
+            TagEntry(
+                namespace=self.default_namespace,
+                key=key,
+                size=info.size,
+                registered_at=_as_utc(info.created_at),
+            )
         )
         await self._write_refs(
             RefRecord(key=key, namespaces=(self.default_namespace,), size=info.size)
@@ -464,6 +485,9 @@ class TagService:
 
     async def list_entries(self, namespace: str) -> list[TagEntry]:
         """List every package registered in a namespace."""
+        if namespace in self._entries:
+            return list(self._entries[namespace].values())
+
         entries: list[TagEntry] = []
         for entry_key in await self.storage.list_metadata(tag_entry_prefix(namespace)):
             key = package_key_from_entry_key(namespace, entry_key)
@@ -472,6 +496,7 @@ class TagService:
             entry = await self.get_entry(namespace, key)
             if entry is not None:
                 entries.append(entry)
+        self._entries[namespace] = {entry.key: entry for entry in entries}
         return entries
 
     async def enforce_retention(

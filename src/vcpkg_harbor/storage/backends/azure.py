@@ -2,7 +2,6 @@
 
 import asyncio
 from collections.abc import AsyncIterator
-from datetime import datetime
 from typing import Any, cast
 
 import structlog
@@ -15,8 +14,16 @@ from vcpkg_harbor.core.exceptions import (
 )
 from vcpkg_harbor.storage.base import PackageInfo
 from vcpkg_harbor.storage.layout import object_key, parse_object_key
+from vcpkg_harbor.storage.streams import UPLOAD_PART_SIZE, iterate_in_thread, run_upload
 
 logger = structlog.get_logger(__name__)
+
+# The SDK buffers whole transfers up to these sizes, 32 to 64 MiB by default.
+TRANSFER_LIMITS: dict[str, Any] = {
+    "max_single_put_size": UPLOAD_PART_SIZE,
+    "max_single_get_size": UPLOAD_PART_SIZE,
+    "max_chunk_get_size": UPLOAD_PART_SIZE,
+}
 
 
 class AzureBackend:
@@ -51,11 +58,13 @@ class AzureBackend:
             from azure.storage.blob import BlobServiceClient
 
             if self.connection_string:
-                self._client = BlobServiceClient.from_connection_string(self.connection_string)
+                self._client = BlobServiceClient.from_connection_string(
+                    self.connection_string, **TRANSFER_LIMITS
+                )
             elif self.account_name and self.account_key:
                 account_url = f"https://{self.account_name}.blob.core.windows.net"
                 self._client = BlobServiceClient(
-                    account_url=account_url, credential=self.account_key
+                    account_url=account_url, credential=self.account_key, **TRANSFER_LIMITS
                 )
             else:
                 raise StorageConnectionError(
@@ -117,7 +126,7 @@ class AzureBackend:
         try:
             loop = asyncio.get_event_loop()
             blob_client = self.container_client.get_blob_client(blob_name)
-            return await loop.run_in_executor(None, blob_client.exists)
+            return bool(await loop.run_in_executor(None, blob_client.exists))
         except Exception as e:
             raise StorageError(f"Error checking package existence: {e}", cause=e)
 
@@ -133,20 +142,19 @@ class AzureBackend:
         blob_name = self._get_blob_name(name, version, sha, triplet, scope)
         logger.debug("Getting package", blob=blob_name)
 
-        if not await self.exists(name, version, sha, triplet, scope):
-            logger.warning("Package not found", blob=blob_name)
-            raise PackageNotFoundError(name, version, sha, triplet)
+        from azure.core.exceptions import ResourceNotFoundError
 
         try:
             loop = asyncio.get_event_loop()
             blob_client = self.container_client.get_blob_client(blob_name)
             downloader = await loop.run_in_executor(None, blob_client.download_blob)
 
-            for chunk in downloader.chunks():
+            async for chunk in iterate_in_thread(iter(downloader.chunks())):
                 yield chunk
 
-        except PackageNotFoundError:
-            raise
+        except ResourceNotFoundError:
+            logger.warning("Package not found", blob=blob_name)
+            raise PackageNotFoundError(name, version, sha, triplet)
         except Exception as e:
             logger.error("Error getting package", blob=blob_name, error=str(e))
             raise StorageError(f"Error getting package: {e}", cause=e)
@@ -170,30 +178,16 @@ class AzureBackend:
             raise PackageAlreadyExistsError(name, version, sha, triplet)
 
         try:
-            chunks = []
-            async for chunk in data:
-                chunks.append(chunk)
-            body = b"".join(chunks)
-            actual_size = len(body)
-
-            loop = asyncio.get_event_loop()
             blob_client = self.container_client.get_blob_client(blob_name)
-            result = await loop.run_in_executor(
-                None,
-                lambda: blob_client.upload_blob(body, content_type="application/octet-stream"),
+            _, actual_size = await run_upload(
+                data,
+                lambda reader: blob_client.upload_blob(
+                    reader, length=size, content_type="application/octet-stream"
+                ),
             )
 
             logger.info("Package uploaded", blob=blob_name, size=actual_size)
-
-            return PackageInfo(
-                name=name,
-                version=version,
-                sha=sha,
-                triplet=triplet,
-                size=actual_size,
-                etag=result.get("etag", "").strip('"'),
-                created_at=datetime.utcnow(),
-            )
+            return await self.stat(name, version, sha, triplet, scope)
 
         except PackageAlreadyExistsError:
             raise
@@ -237,8 +231,7 @@ class AzureBackend:
         """Get package information."""
         blob_name = self._get_blob_name(name, version, sha, triplet, scope)
 
-        if not await self.exists(name, version, sha, triplet, scope):
-            raise PackageNotFoundError(name, version, sha, triplet)
+        from azure.core.exceptions import ResourceNotFoundError
 
         try:
             loop = asyncio.get_event_loop()
@@ -256,8 +249,8 @@ class AzureBackend:
                 created_at=properties.creation_time,
             )
 
-        except PackageNotFoundError:
-            raise
+        except ResourceNotFoundError:
+            raise PackageNotFoundError(name, version, sha, triplet)
         except Exception as e:
             raise StorageError(f"Error getting package info: {e}", cause=e)
 
@@ -332,13 +325,15 @@ class AzureBackend:
 
     async def get_metadata(self, key: str) -> bytes | None:
         """Read a bookkeeping document."""
+        from azure.core.exceptions import ResourceNotFoundError
+
         try:
             loop = asyncio.get_event_loop()
             blob_client = self.container_client.get_blob_client(key)
-            if not await loop.run_in_executor(None, blob_client.exists):
-                return None
             downloader = await loop.run_in_executor(None, blob_client.download_blob)
             return bytes(await loop.run_in_executor(None, downloader.readall))
+        except ResourceNotFoundError:
+            return None
         except Exception as e:
             logger.error("Error reading metadata", key=key, error=str(e))
             raise StorageError(f"Error reading metadata: {e}", cause=e)
@@ -391,7 +386,7 @@ class AzureBackend:
         """Check if Azure is healthy."""
         try:
             loop = asyncio.get_event_loop()
-            return await loop.run_in_executor(None, self.container_client.exists)
+            return bool(await loop.run_in_executor(None, self.container_client.exists))
         except Exception as e:
             logger.warning("Health check failed", error=str(e))
             return False

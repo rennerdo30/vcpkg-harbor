@@ -75,12 +75,20 @@
                     </tr>
                 </thead>
                 <tbody>
+                    {% set largest_size = largest_packages[0].size or 1 %}
                     {% for pkg in largest_packages %}
                     <tr>
                         <th scope="row" class="sticky-col"><a href="{{ url_path('package_detail', name=pkg.name) }}" class="link">{{ pkg.name }}</a></th>
                         <td class="mono">{{ pkg.version }}</td>
                         <td class="mono">{{ pkg.triplet }}</td>
-                        <td class="num primary">{{ pkg.size|filesize }}</td>
+                        <td class="num primary">
+                            <span class="size-cell">
+                                <svg class="size-bar" aria-hidden="true" focusable="false">
+                                    <rect class="gauge-hits" width="{{ '%.1f'|format(pkg.size / largest_size * 100) }}%" height="100%" rx="2" />
+                                </svg>
+                                <span class="size-value">{{ pkg.size|filesize }}</span>
+                            </span>
+                        </td>
                     </tr>
                     {% endfor %}
                 </tbody>

@@ -1,7 +1,10 @@
 """Dashboard routes for web UI."""
 
+import math
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
+from urllib.parse import urlencode
 
 import structlog
 from fastapi import APIRouter, Request
@@ -9,7 +12,8 @@ from fastapi.responses import HTMLResponse
 from fastapi.templating import Jinja2Templates
 
 from vcpkg_harbor.dashboard.filters import register_filters
-from vcpkg_harbor.dashboard.urls import register_url_helpers, template_context
+from vcpkg_harbor.dashboard.urls import register_url_helpers, template_context, url_path
+from vcpkg_harbor.services.package_service import PackagePage, PackageSort
 
 if TYPE_CHECKING:
     from vcpkg_harbor.services.package_service import PackageService
@@ -78,27 +82,61 @@ def _parse_page(raw_page: str) -> int:
         return FIRST_PAGE
 
 
+def _parse_sort(raw_sort: str) -> PackageSort:
+    """Parse the ``sort`` query parameter, falling back to the package name."""
+    try:
+        return PackageSort(raw_sort)
+    except ValueError:
+        logger.debug("Ignoring invalid sort parameter", sort=raw_sort)
+        return PackageSort.NAME
+
+
+def _listing_url(request: Request, search: str, sort: str, page: int = FIRST_PAGE) -> str:
+    """Build a link to the packages page, leaving out parameters at their default."""
+    query: dict[str, str | int] = {}
+    if search:
+        query["search"] = search
+    if sort != PackageSort.NAME:
+        query["sort"] = sort
+    if page != FIRST_PAGE:
+        query["page"] = page
+    path = url_path(request, "packages_list")
+    return f"{path}?{urlencode(query)}" if query else path
+
+
 async def _load_package_listing(request: Request) -> dict[str, object]:
     """Build the template context shared by the packages page and its partial."""
     package_service = get_package_service(request)
 
     search = request.query_params.get("search", "").strip()
+    sort = _parse_sort(request.query_params.get("sort", PackageSort.NAME))
     page = _parse_page(request.query_params.get("page", str(FIRST_PAGE)))
-    offset = (page - FIRST_PAGE) * PACKAGES_PER_PAGE
 
-    if search:
-        packages = await package_service.search_packages(search, limit=PACKAGES_PER_PAGE)
-    else:
-        packages = await package_service.get_package_summaries(
-            limit=PACKAGES_PER_PAGE, offset=offset
+    async def load(number: int) -> PackagePage:
+        offset = (number - FIRST_PAGE) * PACKAGES_PER_PAGE
+        return await package_service.find_packages(
+            search, sort, limit=PACKAGES_PER_PAGE, offset=offset
         )
 
-    logger.debug("Loaded package listing", search=search, page=page, results=len(packages))
+    result = await load(page)
+    page_count = max(FIRST_PAGE, math.ceil(result.total / PACKAGES_PER_PAGE))
+    if page > page_count:
+        # For instance an old link, after packages were deleted.
+        page = page_count
+        result = await load(page)
+
+    logger.debug("Loaded package listing", search=search, sort=sort, page=page, total=result.total)
+    first = (page - FIRST_PAGE) * PACKAGES_PER_PAGE + 1
     return {
-        "packages": packages,
+        "packages": result.packages,
+        "total": result.total,
+        "first": first,
+        "last": first + len(result.packages) - 1,
         "search": search,
+        "sort": sort.value,
         "page": page,
-        "limit": PACKAGES_PER_PAGE,
+        "page_count": page_count,
+        "listing_url": partial(_listing_url, request, search),
     }
 
 
@@ -130,7 +168,7 @@ async def package_detail(request: Request, name: str) -> HTMLResponse:
     cache_stats = await stats_service.get_cache_stats()
     uptime = stats_service.get_uptime_human()
 
-    versions = await package_service.get_package_versions(name, limit=PACKAGE_VERSIONS_LIMIT)
+    versions = await package_service.get_package_versions(name)
 
     if not versions:
         return templates.TemplateResponse(
@@ -144,15 +182,15 @@ async def package_detail(request: Request, name: str) -> HTMLResponse:
             status_code=404,
         )
 
-    total_size = sum(v.size for v in versions)
-
     return templates.TemplateResponse(
         request,
         "package_detail.html",
         {
             "name": name,
-            "versions": versions,
-            "total_size": total_size,
+            "versions": versions[:PACKAGE_VERSIONS_LIMIT],
+            "build_count": len(versions),
+            "total_size": sum(v.size for v in versions),
+            "triplet_count": len({v.triplet for v in versions}),
             "cache_stats": cache_stats,
             "uptime": uptime,
         },

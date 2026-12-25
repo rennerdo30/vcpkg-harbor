@@ -13,7 +13,7 @@ import structlog
 from starlette.datastructures import MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from vcpkg_harbor.core.paths import has_prefix, normalize_prefix
+from vcpkg_harbor.core.paths import ROOT_PATH_KEY, has_prefix, normalize_prefix
 
 logger = structlog.get_logger(__name__)
 
@@ -37,7 +37,10 @@ RAW_PATH_ENCODING = "latin-1"
 
 
 class RootPathMiddleware:
-    """Ensure the request path carries the prefix the app is mounted under.
+    """Announce the mount prefix and ensure the request path carries it.
+
+    Sets the ASGI ``root_path``, which makes every generated URL (docs, dashboard
+    links, HTMX endpoints) include the prefix the app is served under.
 
     Two reverse proxy layouts lead to the same application. One forwards the
     prefixed path verbatim (``/harbor/packages``); the other strips the prefix
@@ -64,17 +67,19 @@ class RootPathMiddleware:
         logger.debug("Root path middleware configured", root_path=self.root_path)
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        """Prepend the mount prefix to the request path when it is missing."""
+        """Set ``root_path`` and prepend it to the request path when missing."""
         if not self.root_path or scope["type"] not in PATH_SCOPE_TYPES:
             await self.app(scope, receive, send)
             return
+
+        scope = dict(scope)
+        scope[ROOT_PATH_KEY] = self.root_path
 
         path: str = scope.get(PATH_KEY, "")
         if has_prefix(path, self.root_path):
             await self.app(scope, receive, send)
             return
 
-        scope = dict(scope)
         scope[PATH_KEY] = f"{self.root_path}{path}"
         raw_path = scope.get(RAW_PATH_KEY)
         if isinstance(raw_path, bytes):

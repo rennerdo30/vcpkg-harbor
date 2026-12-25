@@ -28,7 +28,13 @@ from vcpkg_harbor.core.paths import (
     STATIC_URL_PATH,
 )
 from vcpkg_harbor.dashboard import router as dashboard_router
-from vcpkg_harbor.services import CacheService, PackageService, StatsService, TagService
+from vcpkg_harbor.services import (
+    CacheService,
+    PackageCatalog,
+    PackageService,
+    StatsService,
+    TagService,
+)
 from vcpkg_harbor.storage.registry import get_storage_backend
 
 logger = structlog.get_logger(__name__)
@@ -60,9 +66,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Initialize services
     tag_service = TagService(storage, settings)
     app.state.tag_service = tag_service
-    app.state.cache_service = CacheService(storage, settings, tag_service)
-    app.state.stats_service = StatsService(storage)
-    app.state.package_service = PackageService(storage)
+    catalog = PackageCatalog(storage)
+    app.state.cache_service = CacheService(storage, settings, tag_service, catalog)
+    app.state.stats_service = StatsService(storage, settings.storage.type, catalog)
+    app.state.package_service = PackageService(storage, catalog)
 
     # Log startup info
     if settings.server.read_only:
@@ -103,8 +110,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # Set up logging
     setup_logging(settings)
 
-    # Create FastAPI app. root_path makes every generated URL (docs, dashboard
-    # links, HTMX endpoints) include the prefix the app is served under.
+    # Create FastAPI app
     app = FastAPI(
         title="vcpkg-harbor",
         description="Binary cache server for vcpkg with plugin-based storage backends",
@@ -113,7 +119,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         docs_url=API_DOCS_PATH,
         redoc_url=API_REDOC_PATH,
         openapi_url=API_OPENAPI_PATH,
-        root_path=settings.proxy.root_path,
     )
 
     # Store settings in app state
@@ -157,8 +162,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             frame_options=settings.proxy.frame_options,
         )
 
-    # Outermost layer: make a prefix-stripping proxy look like a prefix-keeping
-    # one, so the /static mount resolves either way.
+    # Outermost layer: announce the prefix the app is served under, and make a
+    # prefix-stripping proxy look like a prefix-keeping one, so the /static mount
+    # resolves either way.
     if settings.proxy.root_path:
         app.add_middleware(RootPathMiddleware, root_path=settings.proxy.root_path)
 

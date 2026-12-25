@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING
 
 import structlog
 
+from vcpkg_harbor.services.catalog import PackageCatalog
+
 if TYPE_CHECKING:
     from vcpkg_harbor.storage.base import StorageBackend
 
@@ -65,13 +67,22 @@ class RequestStats:
 class StatsService:
     """Service for collecting and reporting statistics."""
 
-    def __init__(self, storage: "StorageBackend") -> None:
+    def __init__(
+        self,
+        storage: "StorageBackend",
+        backend_type: str = "unknown",
+        catalog: PackageCatalog | None = None,
+    ) -> None:
         """Initialize the stats service.
 
         Args:
             storage: Storage backend instance
+            backend_type: Name of the storage backend shown in the statistics
+            catalog: Optional shared package catalog, created if omitted
         """
         self.storage = storage
+        self.backend_type = backend_type
+        self.catalog = catalog or PackageCatalog(storage)
         self._cache_hits = 0
         self._cache_misses = 0
         self._uploads = 0
@@ -133,18 +144,18 @@ class StatsService:
     async def get_cache_stats(self) -> CacheStats:
         """Get current cache statistics."""
         try:
-            storage_stats = await self.storage.get_stats()
+            snapshot = await self.catalog.snapshot()
 
             return CacheStats(
-                total_packages=storage_stats.get("total_packages", 0),
-                total_size_bytes=storage_stats.get("total_size_bytes", 0),
-                unique_package_names=storage_stats.get("unique_package_names", 0),
+                total_packages=len(snapshot.packages),
+                total_size_bytes=snapshot.total_size,
+                unique_package_names=len(snapshot.by_name),
                 cache_hits=self._cache_hits,
                 cache_misses=self._cache_misses,
                 uploads=self._uploads,
                 downloads=self._downloads,
                 errors=self._errors,
-                backend_type=storage_stats.get("backend", "unknown"),
+                backend_type=self.backend_type,
                 last_updated=datetime.utcnow(),
             )
         except Exception as e:
@@ -155,7 +166,7 @@ class StatsService:
                 uploads=self._uploads,
                 downloads=self._downloads,
                 errors=self._errors,
-                backend_type="error",
+                backend_type=self.backend_type,
             )
 
     def get_request_stats(self) -> RequestStats:
