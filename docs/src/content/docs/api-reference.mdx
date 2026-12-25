@@ -140,7 +140,7 @@ curl -X PUT --data-binary @package.zip \
   "version": "1.2.13",
   "sha": "abc123def456",
   "size": 1234567,
-  "etag": "d41d8cd98f00b204e9800998ecf8427e",
+  "etag": "18f48e3a41216af8-12d687",
   "tag": null,
   "namespace": "_default",
   "deduplicated": false,
@@ -152,6 +152,7 @@ curl -X PUT --data-binary @package.zip \
 |-------|-------------|
 | tag | The build tag from the request path, `null` when untagged |
 | namespace | The namespace the package was stored in |
+| etag | Opaque identifier of the stored file, its format depends on the storage backend |
 | deduplicated | `true` when the bytes were already stored and only a reference was added |
 | evicted | Number of packages the tag's retention limits evicted |
 

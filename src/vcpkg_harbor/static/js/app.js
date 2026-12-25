@@ -12,10 +12,10 @@
     var SELECTOR_DATETIME = 'time[data-datetime]';
     var SELECTOR_COPY = '[data-copy]';
     var SELECTOR_COPY_LABEL = '[data-copy-label]';
+    var ATTRIBUTE_COPY_IDLE = 'data-copy-idle';
     var ERROR_CONTAINER_ID = 'app-error';
     var COPY_RESET_MS = 2000;
     var ERROR_HIDE_MS = 8000;
-    var LABEL_COPY = 'Copy';
     var LABEL_COPIED = 'Copied';
     var LABEL_COPY_FAILED = 'Press Ctrl+C';
     var LABEL_COPY_ERROR = 'Copy failed';
@@ -65,9 +65,20 @@
         });
     }
 
-    function setCopyLabel(button, text) {
-        var label = button.querySelector(SELECTOR_COPY_LABEL);
-        (label || button).textContent = text;
+    function copyLabel(button) {
+        return button.querySelector(SELECTOR_COPY_LABEL) || button;
+    }
+
+    /* Show the outcome for a moment, then the label the button started with. */
+    function flashCopyLabel(button, text) {
+        var label = copyLabel(button);
+        if (!button.hasAttribute(ATTRIBUTE_COPY_IDLE)) {
+            button.setAttribute(ATTRIBUTE_COPY_IDLE, label.textContent);
+        }
+        label.textContent = text;
+        window.setTimeout(function () {
+            label.textContent = button.getAttribute(ATTRIBUTE_COPY_IDLE);
+        }, COPY_RESET_MS);
     }
 
     /* Clipboard write with a fallback for pages served over plain HTTP. */
@@ -119,14 +130,10 @@
         }
         writeToClipboard(button.getAttribute('data-copy')).then(function () {
             debug('copied to clipboard');
-            setCopyLabel(button, LABEL_COPIED);
+            flashCopyLabel(button, LABEL_COPIED);
         }, function (error) {
             debug('clipboard failed', error);
-            setCopyLabel(button, selectSnippet(button) ? LABEL_COPY_FAILED : LABEL_COPY_ERROR);
-        }).then(function () {
-            window.setTimeout(function () {
-                setCopyLabel(button, LABEL_COPY);
-            }, COPY_RESET_MS);
+            flashCopyLabel(button, selectSnippet(button) ? LABEL_COPY_FAILED : LABEL_COPY_ERROR);
         });
     }
 

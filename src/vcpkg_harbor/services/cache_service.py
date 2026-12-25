@@ -13,6 +13,7 @@ from vcpkg_harbor.core.exceptions import (
     PackageNotFoundError,
     StorageError,
 )
+from vcpkg_harbor.services.catalog import PackageCatalog
 from vcpkg_harbor.services.tag_service import TagService
 from vcpkg_harbor.storage.base import PackageInfo
 from vcpkg_harbor.storage.layout import PackageKey
@@ -48,6 +49,7 @@ class CacheService:
         storage: "StorageBackend",
         settings: "Settings",
         tag_service: TagService | None = None,
+        catalog: PackageCatalog | None = None,
     ) -> None:
         """Initialize the cache service.
 
@@ -55,10 +57,12 @@ class CacheService:
             storage: Storage backend instance
             settings: Application settings
             tag_service: Optional tag service, created from settings if omitted
+            catalog: Optional package catalog to refresh after changes
         """
         self.storage = storage
         self.settings = settings
         self.tags = tag_service or TagService(storage, settings)
+        self.catalog = catalog or PackageCatalog(storage)
         self._read_only = settings.server.read_only
         self._write_only = settings.server.write_only
 
@@ -104,15 +108,15 @@ class CacheService:
             )
             raise StorageError(f"Error checking package existence: {e}", cause=e)
 
-    async def get_package(
+    async def open_package(
         self,
         name: str,
         version: str,
         sha: str,
         triplet: str,
         tag: str | None = None,
-    ) -> AsyncIterator[bytes]:
-        """Get a package from the cache.
+    ) -> tuple[PackageInfo, AsyncIterator[bytes]]:
+        """Open a package for download.
 
         Args:
             name: Package name
@@ -121,8 +125,8 @@ class CacheService:
             triplet: Target triplet (e.g., x64-linux, x64-windows)
             tag: Optional build tag
 
-        Yields:
-            Package data chunks
+        Returns:
+            The package metadata and an iterator over its data
 
         Raises:
             PackageNotFoundError: If the package doesn't exist in the namespace
@@ -139,28 +143,21 @@ class CacheService:
             )
             raise PackageNotFoundError(name, version, sha, triplet)
 
+        info, scope = await self._locate(key, namespace, tag)
+        logger.info("Downloading package", package=key.path, namespace=namespace)
+        return info, self.storage.get(name, version, sha, triplet, scope=scope)
+
+    async def _locate(
+        self, key: PackageKey, namespace: str, tag: str | None
+    ) -> tuple[PackageInfo, str | None]:
+        """Return a package's metadata and the object scope holding its bytes."""
         visible, scope = await self.tags.resolve_read(namespace, key)
         if not visible:
-            logger.warning("Package not in namespace", package=key.path, namespace=namespace)
-            raise PackageNotFoundError(name, version, sha, triplet)
+            raise PackageNotFoundError(key.name, key.version, key.sha, key.triplet)
 
-        logger.info("Downloading package", package=key.path, namespace=namespace)
-
-        try:
-            async for chunk in self.storage.get(name, version, sha, triplet, scope=scope):
-                yield chunk
-            logger.info("Package download complete", package=key.path, namespace=namespace)
-        except PackageNotFoundError:
-            logger.warning("Package not found", package=key.path, namespace=namespace)
-            raise
-        except Exception as e:
-            logger.error(
-                "Error downloading package",
-                package=key.path,
-                namespace=namespace,
-                error=str(e),
-            )
-            raise StorageError(f"Error downloading package: {e}", cause=e)
+        info = await self.storage.stat(key.name, key.version, key.sha, key.triplet, scope=scope)
+        info.tag = tag
+        return info, scope
 
     async def put_package(
         self,
@@ -251,6 +248,8 @@ class CacheService:
             info.tag = tag
             await self.tags.register(namespace, key, info.size, scope=scope)
             evicted = await self.tags.enforce_retention(namespace, keep=key)
+            if evicted:
+                self.catalog.invalidate()
 
             return StoredPackage(
                 info=info,
@@ -273,6 +272,7 @@ class CacheService:
                 key.name, key.version, key.sha, key.triplet, data, size, scope=scope
             )
             logger.info("Package uploaded successfully", package=key.path, size=info.size)
+            self.catalog.invalidate()
             return info
         except PackageAlreadyExistsError:
             logger.warning("Package already exists", package=key.path)
@@ -350,6 +350,7 @@ class CacheService:
                         return True
 
                 deleted = await self.storage.delete(name, version, sha, triplet, scope=scope)
+                self.catalog.invalidate()
                 if deleted:
                     logger.info("Package deleted", package=key.path, namespace=namespace)
                 else:
@@ -392,10 +393,5 @@ class CacheService:
         key = PackageKey(name, version, sha, triplet)
         namespace = self.tags.resolve_namespace(tag)
 
-        visible, scope = await self.tags.resolve_read(namespace, key)
-        if not visible:
-            raise PackageNotFoundError(name, version, sha, triplet)
-
-        info = await self.storage.stat(name, version, sha, triplet, scope=scope)
-        info.tag = tag
+        info, _ = await self._locate(key, namespace, tag)
         return info

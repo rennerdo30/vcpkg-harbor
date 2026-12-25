@@ -475,6 +475,45 @@
   .table .primary { color: var(--vh-ink); font-weight: 600; }
   .table .mono { font-family: var(--vh-font-mono); font-size: 0.8125rem; }
 
+  /* Column headers that sort: the arrow marks the active column. */
+  .sort-link {
+    display: inline-flex;
+    align-items: baseline;
+    gap: var(--vh-space-1);
+    border-radius: 2px;
+    transition: color var(--vh-transition);
+  }
+
+  .sort-link:hover { color: var(--vh-ink); text-decoration: underline; text-underline-offset: 3px; }
+  .sort-mark { visibility: hidden; }
+  .sort-link:hover .sort-mark { visibility: visible; opacity: 0.5; }
+  [aria-sort] .sort-link { color: var(--vh-ink); }
+  [aria-sort] .sort-link .sort-mark { visibility: visible; color: var(--vh-accent); opacity: 1; }
+
+  /* Right-aligned columns keep their label on the number edge. */
+  .num .sort-link { flex-direction: row-reverse; }
+
+  /* Size with a bar that compares it to the largest row. */
+  .size-cell { display: inline-flex; align-items: center; gap: var(--vh-space-3); }
+  .size-value { min-width: 5.5rem; }
+  .size-bar { width: 8rem; height: 0.5rem; }
+
+  @media (max-width: 39.99rem) {
+    .size-bar { display: none; }
+  }
+
+  .hash-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--vh-space-2);
+    border-radius: 2px;
+    color: var(--vh-ink-muted);
+    transition: color var(--vh-transition);
+  }
+
+  .hash-btn:hover { color: var(--vh-accent); }
+  .hash-label { min-width: 13ch; text-align: left; }
+
   /* Keep the identifying column in view while the rest scrolls on phones. */
   .table .sticky-col {
     position: sticky;
@@ -532,6 +571,15 @@
     place-items: center;
     width: 2.5rem;
     color: var(--vh-ink-faint);
+    pointer-events: none;
+  }
+
+  .search-field-status {
+    position: absolute;
+    inset-block: 0;
+    right: 2.5rem;
+    display: grid;
+    place-items: center;
     pointer-events: none;
   }
 
@@ -674,14 +722,6 @@
     border-radius: var(--vh-radius-control);
     background: var(--vh-danger-soft);
     color: var(--vh-ink);
-    font-size: var(--vh-text-sm);
-  }
-
-  .loading-note {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--vh-space-2);
-    color: var(--vh-ink-muted);
     font-size: var(--vh-text-sm);
   }
 

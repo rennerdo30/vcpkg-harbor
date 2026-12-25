@@ -1,8 +1,15 @@
-{% from "_macros.html" import empty_state, icon %}
+{% from "_macros.html" import empty_state, icon, sort_header, timestamp %}
 {#
   Package listing table plus pagination. Rendered both inside packages.html and
   standalone by /partials/packages for search-as-you-type.
 #}
+{% if packages %}
+<p class="mb-3 text-sm text-ink-muted">
+    {% if page_count > 1 %}Showing {{ first|count }}&ndash;{{ last|count }} of {% endif -%}
+    <strong class="text-ink">{{ total|count }}</strong> {{ "package" if total == 1 else "packages" }}
+    {%- if search %} matching “{{ search }}”{% endif %}
+</p>
+{% endif %}
 <div class="panel overflow-hidden">
     {% if packages %}
     <div class="table-wrap">
@@ -12,10 +19,12 @@
             </caption>
             <thead>
                 <tr>
-                    <th scope="col" class="sticky-col">Package</th>
+                    {{ sort_header("Package", listing_url("name"), sort == "name", "ascending", "sticky-col") }}
                     <th scope="col">Latest version</th>
                     <th scope="col" class="num">Versions</th>
-                    <th scope="col" class="num">Size</th>
+                    {{ sort_header("Builds", listing_url("builds"), sort == "builds", "descending", "num") }}
+                    {{ sort_header("Size", listing_url("size"), sort == "size", "descending", "num") }}
+                    {{ sort_header("Last cached", listing_url("recent"), sort == "recent", "descending", "num") }}
                 </tr>
             </thead>
             <tbody>
@@ -26,7 +35,9 @@
                     </th>
                     <td class="mono">{{ pkg.latest_version or "—" }}</td>
                     <td class="num">{{ pkg.version_count|count }}</td>
+                    <td class="num">{{ pkg.build_count|count }}</td>
                     <td class="num primary">{{ pkg.total_size|filesize }}</td>
+                    <td class="num">{{ timestamp(pkg.last_cached) }}</td>
                 </tr>
                 {% endfor %}
             </tbody>
@@ -39,11 +50,10 @@
     {% endif %}
 </div>
 
-{% if packages and not search %}
-{% set has_next = packages|length >= limit %}
+{% if page_count > 1 %}
 <nav class="mt-4 flex items-center justify-between gap-4" aria-label="Package pagination">
     {% if page > 1 %}
-    <a href="{{ url_path('packages_list') }}?page={{ page - 1 }}" class="btn" rel="prev">
+    <a href="{{ listing_url(sort, page - 1) }}" class="btn" rel="prev">
         {{ icon("arrow-left", "h-4 w-4") }} Previous
     </a>
     {% else %}
@@ -51,9 +61,9 @@
         {{ icon("arrow-left", "h-4 w-4") }} Previous
     </span>
     {% endif %}
-    <span class="text-sm text-ink-muted">Page {{ page|count }}</span>
-    {% if has_next %}
-    <a href="{{ url_path('packages_list') }}?page={{ page + 1 }}" class="btn" rel="next">
+    <span class="text-sm text-ink-muted">Page {{ page|count }} of {{ page_count|count }}</span>
+    {% if page < page_count %}
+    <a href="{{ listing_url(sort, page + 1) }}" class="btn" rel="next">
         Next {{ icon("arrow-left", "h-4 w-4 rotate-180") }}
     </a>
     {% else %}

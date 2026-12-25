@@ -1,10 +1,14 @@
 """Package service for managing and querying packages."""
 
+import heapq
 from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
 from typing import TYPE_CHECKING
 
 import structlog
 
+from vcpkg_harbor.services.catalog import PackageCatalog, PackageSummary, version_key
 from vcpkg_harbor.storage.base import PackageInfo
 
 if TYPE_CHECKING:
@@ -37,27 +41,45 @@ class PackageVersion:
         )
 
 
-@dataclass
-class PackageSummary:
-    """Summary information about a package."""
+class PackageSort(StrEnum):
+    """Orders the package list can be shown in."""
 
-    name: str
-    version_count: int
-    total_size: int
-    latest_version: str | None = None
-    versions: list[str] | None = None
+    NAME = "name"
+    SIZE = "size"
+    BUILDS = "builds"
+    RECENT = "recent"
+
+
+@dataclass
+class PackagePage:
+    """One page of the package list.
+
+    Attributes:
+        packages: Summaries on this page.
+        total: Number of packages on all pages.
+    """
+
+    packages: list[PackageSummary]
+    total: int
+
+
+def _cached_at(created_at: datetime | None) -> float:
+    """Sort key for timestamps, with unknown ones first."""
+    return created_at.timestamp() if created_at else 0.0
 
 
 class PackageService:
     """Service for querying package information."""
 
-    def __init__(self, storage: "StorageBackend") -> None:
+    def __init__(self, storage: "StorageBackend", catalog: PackageCatalog | None = None) -> None:
         """Initialize the package service.
 
         Args:
             storage: Storage backend instance
+            catalog: Optional shared package catalog, created if omitted
         """
         self.storage = storage
+        self.catalog = catalog or PackageCatalog(storage)
 
     async def list_packages(
         self,
@@ -78,111 +100,58 @@ class PackageService:
         logger.debug("Listing packages", prefix=prefix, limit=limit, offset=offset)
         return await self.storage.list_packages(prefix=prefix, limit=limit, offset=offset)
 
-    async def get_package_summaries(
+    async def find_packages(
         self,
+        search: str = "",
+        sort: PackageSort = PackageSort.NAME,
         limit: int = 50,
         offset: int = 0,
-    ) -> list[PackageSummary]:
-        """Get summaries of all packages grouped by name.
+    ) -> PackagePage:
+        """Find packages, grouped by name.
 
         Args:
-            limit: Maximum number of unique packages to return
+            search: Text to look for anywhere in the package name
+            sort: Order of the result
+            limit: Maximum number of packages to return
             offset: Number of packages to skip
 
         Returns:
-            List of PackageSummary objects
+            The requested page and the total number of matches
         """
-        logger.debug("Getting package summaries", limit=limit, offset=offset)
+        logger.debug("Finding packages", search=search, sort=sort, limit=limit, offset=offset)
 
-        # Get all packages (no limit for grouping)
-        all_packages = await self.storage.list_packages()
+        needle = search.lower()
+        snapshot = await self.catalog.snapshot()
+        found = [summary for summary in snapshot.summaries if needle in summary.name.lower()]
 
-        # Group by name
-        package_groups: dict[str, list[PackageInfo]] = {}
-        for pkg in all_packages:
-            if pkg.name not in package_groups:
-                package_groups[pkg.name] = []
-            package_groups[pkg.name].append(pkg)
+        # Summaries come sorted by name, which stays the order between equals.
+        if sort is PackageSort.SIZE:
+            found.sort(key=lambda summary: summary.total_size, reverse=True)
+        elif sort is PackageSort.BUILDS:
+            found.sort(key=lambda summary: summary.build_count, reverse=True)
+        elif sort is PackageSort.RECENT:
+            found.sort(key=lambda summary: _cached_at(summary.last_cached), reverse=True)
 
-        # Create summaries
-        summaries = []
-        sorted_names = sorted(package_groups.keys())
+        return PackagePage(packages=found[offset : offset + limit], total=len(found))
 
-        for name in sorted_names[offset : offset + limit]:
-            packages = package_groups[name]
-            versions = list({p.version for p in packages})
-
-            # Sort versions (try semver-like sorting)
-            versions.sort(reverse=True)
-
-            summaries.append(
-                PackageSummary(
-                    name=name,
-                    version_count=len(versions),
-                    total_size=sum(p.size for p in packages),
-                    latest_version=versions[0] if versions else None,
-                    versions=versions[:5],  # Top 5 versions
-                )
-            )
-
-        return summaries
-
-    async def get_package_versions(
-        self,
-        name: str,
-        limit: int = 50,
-        offset: int = 0,
-    ) -> list[PackageVersion]:
-        """Get all versions of a specific package.
+    async def get_package_versions(self, name: str) -> list[PackageVersion]:
+        """Get all cached builds of a specific package.
 
         Args:
             name: Package name
-            limit: Maximum number of versions to return
-            offset: Number of versions to skip
 
         Returns:
-            List of PackageVersion objects
+            List of PackageVersion objects, newest version first
         """
-        logger.debug("Getting package versions", name=name, limit=limit, offset=offset)
+        logger.debug("Getting package versions", name=name)
 
-        # Get packages with name prefix
-        packages = await self.storage.list_packages(prefix=f"{name}/")
-
-        # Filter to exact name match and convert to versions
-        versions = []
-        for pkg in packages:
-            if pkg.name == name:
-                versions.append(PackageVersion.from_package_info(pkg))
-
-        # Sort by version (newest first)
-        versions.sort(key=lambda v: v.version, reverse=True)
-
-        return versions[offset : offset + limit]
-
-    async def search_packages(
-        self,
-        query: str,
-        limit: int = 50,
-    ) -> list[PackageSummary]:
-        """Search packages by name.
-
-        Args:
-            query: Search query (partial name match)
-            limit: Maximum number of results
-
-        Returns:
-            List of matching PackageSummary objects
-        """
-        logger.debug("Searching packages", query=query, limit=limit)
-
-        # Get all summaries and filter
-        all_summaries = await self.get_package_summaries(limit=1000)
-
-        # Filter by query
-        query_lower = query.lower()
-        matching = [s for s in all_summaries if query_lower in s.name.lower()]
-
-        return matching[:limit]
+        snapshot = await self.catalog.snapshot()
+        builds = sorted(
+            snapshot.by_name.get(name, []),
+            key=lambda build: (version_key(build.version), _cached_at(build.created_at)),
+            reverse=True,
+        )
+        return [PackageVersion.from_package_info(build) for build in builds]
 
     async def get_recent_packages(
         self,
@@ -198,13 +167,8 @@ class PackageService:
         """
         logger.debug("Getting recent packages", limit=limit)
 
-        # Get all packages and sort by creation date
-        packages = await self.storage.list_packages(limit=limit * 3)
-
-        # Sort by creation date (newest first)
-        packages.sort(key=lambda p: p.created_at or "", reverse=True)
-
-        return packages[:limit]
+        snapshot = await self.catalog.snapshot()
+        return heapq.nlargest(limit, snapshot.packages, key=lambda p: _cached_at(p.created_at))
 
     async def get_largest_packages(
         self,
@@ -220,10 +184,5 @@ class PackageService:
         """
         logger.debug("Getting largest packages", limit=limit)
 
-        # Get all packages
-        packages = await self.storage.list_packages()
-
-        # Sort by size (largest first)
-        packages.sort(key=lambda p: p.size, reverse=True)
-
-        return packages[:limit]
+        snapshot = await self.catalog.snapshot()
+        return heapq.nlargest(limit, snapshot.packages, key=lambda p: p.size)
