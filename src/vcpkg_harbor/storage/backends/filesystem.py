@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import time
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,6 +22,7 @@ from vcpkg_harbor.storage.base import PackageInfo
 from vcpkg_harbor.storage.layout import (
     OBJECTS_PREFIX,
     RESERVED_PREFIX,
+    UPLOADS_PREFIX,
     object_key,
     parse_object_key,
 )
@@ -29,6 +31,10 @@ logger = structlog.get_logger(__name__)
 
 # Size of the chunks used for streaming reads.
 CHUNK_SIZE = 64 * 1024
+
+# Age after which an unfinished upload must stem from a server that was killed.
+# Generous, because another worker may still be receiving it.
+STALE_UPLOAD_SECONDS = 24 * 60 * 60
 
 
 def _etag(stat: os.stat_result) -> str:
@@ -85,10 +91,22 @@ class FilesystemBackend:
 
         try:
             self.base_path.mkdir(parents=True, exist_ok=True)
+            self._remove_stale_uploads()
             logger.debug("Storage directory ready", path=str(self.base_path))
         except Exception as e:
             logger.error("Failed to initialize filesystem backend", error=str(e))
             raise StorageError(f"Failed to initialize filesystem storage: {e}", cause=e)
+
+    def _remove_stale_uploads(self) -> None:
+        """Delete uploads left behind by a server that was killed."""
+        oldest = time.time() - STALE_UPLOAD_SECONDS
+        for path in self._resolve(UPLOADS_PREFIX).glob("*"):
+            try:
+                if path.stat().st_mtime < oldest:
+                    path.unlink()
+                    logger.info("Removed unfinished upload", path=str(path))
+            except OSError as e:
+                logger.warning("Could not remove unfinished upload", path=str(path), error=str(e))
 
     async def close(self) -> None:
         """Close the filesystem backend (no-op for filesystem)."""
@@ -143,8 +161,13 @@ class FilesystemBackend:
         size: int | None = None,
         scope: str | None = None,
     ) -> PackageInfo:
-        """Store a package."""
+        """Store a package.
+
+        The data is written next to the packages and renamed once it is complete, so
+        neither readers nor a crash ever see a partial package.
+        """
         package_path = self._get_package_path(name, version, sha, triplet, scope)
+        upload_path = self._resolve(f"{UPLOADS_PREFIX}/{uuid4().hex}")
         logger.debug("Putting package", path=str(package_path))
 
         # Check if already exists
@@ -153,13 +176,13 @@ class FilesystemBackend:
             raise PackageAlreadyExistsError(name, version, sha, triplet)
 
         try:
-            # Create parent directories
-            package_path.parent.mkdir(parents=True, exist_ok=True)
-
-            # Write data to file
-            async with aiofiles.open(package_path, "wb") as f:
+            upload_path.parent.mkdir(parents=True, exist_ok=True)
+            async with aiofiles.open(upload_path, "wb") as f:
                 async for chunk in data:
                     await f.write(chunk)
+
+            package_path.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(upload_path, package_path)
 
             stat = package_path.stat()
             logger.info("Package uploaded", path=str(package_path), size=stat.st_size)
@@ -174,14 +197,12 @@ class FilesystemBackend:
                 created_at=datetime.fromtimestamp(stat.st_ctime, UTC),
             )
 
-        except PackageAlreadyExistsError:
-            raise
         except Exception as e:
-            # Clean up partial file on error
-            if package_path.exists():
-                package_path.unlink()
             logger.error("Error uploading package", path=str(package_path), error=str(e))
             raise StorageError(f"Error uploading package: {e}", cause=e)
+        finally:
+            # Already renamed after a successful upload.
+            upload_path.unlink(missing_ok=True)
 
     async def delete(
         self,
