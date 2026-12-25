@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.1.1] - 2026-12-26
+
 ### Fixed
 
 - The filesystem backend no longer serves incomplete packages. A download during an
@@ -151,6 +153,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Basic REST API for vcpkg binary caching
 - Docker support
 
+[2.1.1]: https://github.com/rennerdo30/vcpkg-harbor/compare/v2.1.0...v2.1.1
 [2.1.0]: https://github.com/rennerdo30/vcpkg-harbor/releases/tag/v2.1.0
 [2.0.0]: https://github.com/rennerdo30/vcpkg-harbor/compare/v1.0.0...v2.0.0
 [1.0.0]: https://github.com/rennerdo30/vcpkg-harbor/releases/tag/v1.0.0
