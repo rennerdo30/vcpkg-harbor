@@ -6,6 +6,9 @@
 - Cross-tag deduplication requires matching SHA-256 content digests. Conflicting
   bytes return HTTP 409 without creating a tag reference.
 - Missing objects can be re-uploaded and stale references can be deleted.
+- A package becomes visible only after its upload is complete. Interrupted uploads
+  and server crashes leave no partial package. The filesystem backend receives
+  uploads in `_harbor/uploads` and renames them into place.
 - Tag mutations, including retention and object deletion, run serially in one
   writer process. Tagged deployments support one worker and one replica.
 - Tag validation errors return HTTP 400 before storage operations.
