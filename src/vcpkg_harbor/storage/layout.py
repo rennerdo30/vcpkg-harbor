@@ -33,6 +33,10 @@ REFS_PREFIX = f"{RESERVED_PREFIX}/refs"
 # Tag private object copies (deduplication disabled): _harbor/objects/{tag}/...
 OBJECTS_PREFIX = f"{RESERVED_PREFIX}/objects"
 
+# Uploads in progress, on backends that cannot write an object atomically. Never
+# reported as packages.
+UPLOADS_PREFIX = f"{RESERVED_PREFIX}/uploads"
+
 # Suffix used for all bookkeeping documents.
 METADATA_SUFFIX = ".json"
 
